@@ -1,6 +1,8 @@
 import io
-import numpy as np
+import os
+
 import cv2
+import numpy as np
 import tensorflow as tf
 
 from PIL import Image
@@ -15,7 +17,9 @@ from fastapi.middleware.cors import CORSMiddleware
 IMG_SIZE = 224
 MC_SAMPLES = 30
 
-MODEL_PATH = "age_model_final.h5"
+# Always locate the model relative to this main.py file
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+MODEL_PATH = os.path.join(BASE_DIR, "age_model_final.h5")
 
 
 # ============================================================
@@ -32,60 +36,149 @@ app = FastAPI(
 # CORS
 # ============================================================
 
+# Keep this open while testing.
+# After your Netlify URL is available, replace "*" with
+# your actual frontend domain.
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
 
 # ============================================================
-# LOAD MODEL
+# GLOBAL STATE
 # ============================================================
 
-print("Loading age prediction model...")
+model = None
+face_detector = None
 
-model = tf.keras.models.load_model(
-    MODEL_PATH,
-    compile=False
+
+# ============================================================
+# STARTUP
+# ============================================================
+
+@app.on_event("startup")
+async def startup_event():
+
+    global model
+    global face_detector
+
+    # --------------------------------------------------------
+    # Load model
+    # --------------------------------------------------------
+
+    try:
+
+        print("=" * 60)
+        print("Loading age prediction model...")
+        print(f"Model path: {MODEL_PATH}")
+
+        if not os.path.exists(MODEL_PATH):
+            raise FileNotFoundError(
+                f"Model file not found: {MODEL_PATH}"
+            )
+
+        model = tf.keras.models.load_model(
+            MODEL_PATH,
+            compile=False
+        )
+
+        print("✓ Model loaded successfully")
+        print(f"  Input shape : {model.input_shape}")
+        print(f"  Output shape: {model.output_shape}")
+
+    except Exception as e:
+
+        print("✗ Failed to load model")
+        print(f"Error: {e}")
+
+        raise
+
+
+    # --------------------------------------------------------
+    # Load face detector
+    # --------------------------------------------------------
+
+    try:
+
+        print("Loading face detector...")
+
+        cascade_path = (
+            cv2.data.haarcascades
+            + "haarcascade_frontalface_default.xml"
+        )
+
+        face_detector = cv2.CascadeClassifier(
+            cascade_path
+        )
+
+        if face_detector.empty():
+
+            raise RuntimeError(
+                "Failed to load Haar Cascade face detector"
+            )
+
+        print("✓ Face detector loaded successfully")
+        print("=" * 60)
+
+    except Exception as e:
+
+        print("✗ Failed to load face detector")
+        print(f"Error: {e}")
+
+        raise
+
+
+# ============================================================
+# SHUTDOWN
+# ============================================================
+
+@app.on_event("shutdown")
+async def shutdown_event():
+
+    global model
+    global face_detector
+
+    model = None
+    face_detector = None
+
+    print("Application shutdown complete")
+
+
+# ============================================================
+# ROOT
+# ============================================================
+
+@app.api_route(
+    "/",
+    methods=["GET", "HEAD"]
 )
+def home():
 
-print("Model loaded successfully.")
-
-print("Input shape:", model.input_shape)
-print("Output shape:", model.output_shape)
-
-
-# ============================================================
-# FACE DETECTOR
-# ============================================================
-
-face_detector = cv2.CascadeClassifier(
-    cv2.data.haarcascades +
-    "haarcascade_frontalface_default.xml"
-)
+    return {
+        "message": "AI Age Prediction API is running",
+        "status": "healthy"
+    }
 
 
 # ============================================================
 # HEALTH CHECK
 # ============================================================
 
-@app.get("/")
-def home():
-
-    return {
-        "message": "AI Age Prediction API is running"
-    }
-
-
-@app.get("/health")
+@app.api_route(
+    "/health",
+    methods=["GET", "HEAD"]
+)
 def health():
 
     return {
         "status": "healthy",
-        "model_loaded": model is not None
+        "model_loaded": model is not None,
+        "face_detector_loaded": face_detector is not None
     }
 
 
@@ -112,34 +205,25 @@ def get_age_group(age):
 
 
 # ============================================================
-# AGE RANGE
-# ============================================================
-
-def get_age_range(age, uncertainty):
-
-    low = max(
-        0,
-        int(age - uncertainty)
-    )
-
-    high = min(
-        100,
-        int(age + uncertainty)
-    )
-
-    return low, high
-
-
-# ============================================================
 # FACE DETECTION
 # ============================================================
 
 def detect_face(image):
 
+    if face_detector is None:
+
+        raise RuntimeError(
+            "Face detector is not loaded"
+        )
+
+    # Convert RGB → grayscale
+
     gray = cv2.cvtColor(
         image,
         cv2.COLOR_RGB2GRAY
     )
+
+    # Detect faces
 
     faces = face_detector.detectMultiScale(
         gray,
@@ -148,10 +232,14 @@ def detect_face(image):
         minSize=(60, 60)
     )
 
+    # No face
+
     if len(faces) == 0:
+
         return None
 
     # Select largest face
+
     largest_face = max(
         faces,
         key=lambda face: face[2] * face[3]
@@ -159,11 +247,21 @@ def detect_face(image):
 
     x, y, w, h = largest_face
 
-    # Add some padding around face
-    padding = int(0.20 * max(w, h))
+    # Add 20% padding
 
-    x1 = max(0, x - padding)
-    y1 = max(0, y - padding)
+    padding = int(
+        0.20 * max(w, h)
+    )
+
+    x1 = max(
+        0,
+        x - padding
+    )
+
+    y1 = max(
+        0,
+        y - padding
+    )
 
     x2 = min(
         image.shape[1],
@@ -189,24 +287,53 @@ def detect_face(image):
 
 def predict_age(img_array):
 
-    predictions = np.array([
-        model(
-            img_array,
-            training=True
-        ).numpy()[0][0]
+    if model is None:
 
-        for _ in range(MC_SAMPLES)
-    ])
+        raise RuntimeError(
+            "Age prediction model is not loaded"
+        )
 
-    age = float(
-        np.mean(predictions)
-    )
+    try:
 
-    uncertainty = float(
-        np.std(predictions)
-    )
+        predictions = []
 
-    return age, uncertainty
+        # Monte Carlo Dropout
+
+        for _ in range(MC_SAMPLES):
+
+            prediction = model(
+                img_array,
+                training=True
+            ).numpy()[0][0]
+
+            predictions.append(
+                float(prediction)
+            )
+
+        predictions = np.array(
+            predictions,
+            dtype=np.float32
+        )
+
+        # Mean prediction
+
+        age = float(
+            np.mean(predictions)
+        )
+
+        # Standard deviation
+
+        uncertainty = float(
+            np.std(predictions)
+        )
+
+        return age, uncertainty
+
+    except Exception as e:
+
+        raise RuntimeError(
+            f"Age prediction failed: {str(e)}"
+        )
 
 
 # ============================================================
@@ -218,15 +345,15 @@ async def predict(
     file: UploadFile = File(...)
 ):
 
-    # --------------------------------------------------------
+    # ========================================================
     # Validate file
-    # --------------------------------------------------------
+    # ========================================================
 
-    allowed_types = [
+    allowed_types = {
         "image/jpeg",
         "image/png",
         "image/jpg"
-    ]
+    }
 
     if file.content_type not in allowed_types:
 
@@ -236,17 +363,28 @@ async def predict(
         )
 
 
-    # --------------------------------------------------------
+    # ========================================================
     # Read image
-    # --------------------------------------------------------
-
-    contents = await file.read()
+    # ========================================================
 
     try:
+
+        contents = await file.read()
+
+        if not contents:
+
+            raise HTTPException(
+                status_code=400,
+                detail="Uploaded file is empty."
+            )
 
         image = Image.open(
             io.BytesIO(contents)
         ).convert("RGB")
+
+    except HTTPException:
+
+        raise
 
     except Exception:
 
@@ -256,103 +394,161 @@ async def predict(
         )
 
 
-    # --------------------------------------------------------
-    # Convert PIL → OpenCV/Numpy
-    # --------------------------------------------------------
+    # ========================================================
+    # Convert PIL → NumPy
+    # ========================================================
 
-    image_array = np.array(
-        image
-    )
+    try:
+
+        image_array = np.array(
+            image
+        )
+
+    except Exception:
+
+        raise HTTPException(
+            status_code=400,
+            detail="Failed to process image data."
+        )
 
 
-    # --------------------------------------------------------
-    # Detect face
-    # --------------------------------------------------------
+    # ========================================================
+    # Face detection
+    # ========================================================
 
-    face = detect_face(
-        image_array
-    )
+    try:
 
+        face = detect_face(
+            image_array
+        )
+
+    except Exception as e:
+
+        print(
+            f"Face detection error: {e}"
+        )
+
+        raise HTTPException(
+            status_code=500,
+            detail="Face detection error."
+        )
+
+
+    # ========================================================
+    # No face
+    # ========================================================
 
     if face is None:
 
         raise HTTPException(
             status_code=400,
-            detail="No human face detected. Please upload a clear face image."
+            detail=(
+                "No human face detected. "
+                "Please upload an image containing a face."
+            )
         )
 
 
-    # --------------------------------------------------------
-    # Resize
-    # --------------------------------------------------------
+    # ========================================================
+    # Preprocess face
+    # ========================================================
 
-    face_image = Image.fromarray(
-        face
-    )
+    try:
 
-    face_image = face_image.resize(
-        (IMG_SIZE, IMG_SIZE)
-    )
+        face_image = Image.fromarray(
+            face
+        )
 
+        face_image = face_image.resize(
+            (IMG_SIZE, IMG_SIZE)
+        )
 
-    # --------------------------------------------------------
-    # Convert to model input
-    # --------------------------------------------------------
+        img_array = np.array(
+            face_image
+        ).astype("float32")
 
-    img_array = np.array(
-        face_image
-    ).astype("float32")
+        img_array = np.expand_dims(
+            img_array,
+            axis=0
+        )
 
+    except Exception as e:
 
-    img_array = np.expand_dims(
-        img_array,
-        axis=0
-    )
+        print(
+            f"Preprocessing error: {e}"
+        )
 
-
-    # --------------------------------------------------------
-    # Prediction
-    # --------------------------------------------------------
-
-    age, uncertainty = predict_age(
-        img_array
-    )
+        raise HTTPException(
+            status_code=400,
+            detail="Failed to preprocess image."
+        )
 
 
-    # Keep age between 0 and 100
+    # ========================================================
+    # Predict age
+    # ========================================================
+
+    try:
+
+        age, uncertainty = predict_age(
+            img_array
+        )
+
+    except Exception as e:
+
+        print(
+            f"Prediction error: {e}"
+        )
+
+        raise HTTPException(
+            status_code=500,
+            detail="Age prediction failed."
+        )
+
+
+    # ========================================================
+    # Clamp age
+    # ========================================================
+
     age = max(
         0,
         min(100, age)
     )
 
-
-    age_rounded = round(age)
-
-
-    # --------------------------------------------------------
-    # Age range
-    # --------------------------------------------------------
-
-    low, high = get_age_range(
-        age,
-        uncertainty
+    age_rounded = round(
+        age
     )
 
 
-    # --------------------------------------------------------
+    # ========================================================
+    # Age range
+    # ========================================================
+
+    low = max(
+        0,
+        int(age - uncertainty)
+    )
+
+    high = min(
+        100,
+        int(age + uncertainty)
+    )
+
+
+    # ========================================================
     # Age group
-    # --------------------------------------------------------
+    # ========================================================
 
     age_group = get_age_group(
         age
     )
 
 
-    # --------------------------------------------------------
+    # ========================================================
     # Response
-    # --------------------------------------------------------
+    # ========================================================
 
-    return {
+    result = {
 
         "success": True,
 
@@ -370,3 +566,12 @@ async def predict(
             1
         )
     }
+
+    print(
+        f"Prediction: age={age_rounded}, "
+        f"group={age_group}, "
+        f"range={low}-{high}, "
+        f"uncertainty={uncertainty:.1f}"
+    )
+
+    return result
